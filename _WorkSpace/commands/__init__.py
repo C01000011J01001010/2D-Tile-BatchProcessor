@@ -8,6 +8,9 @@ from .region_commands import (
 )
 from .tile_order_commands import (
     AssignTileOrderCommand,
+    UnassignTileOrderCommand,
+    SwapOrMoveTileOrderCommand,
+    BatchTileOrderCommand,
     ResetTileOrderCommand,
     ReplaceTileOrderMappingsCommand,
     ShiftRemoveTileOrderCommand,
@@ -22,6 +25,9 @@ __all__ = [
     "AutoSliceRegionsCommand",
     "BatchModifyRegionsCommand",
     "AssignTileOrderCommand",
+    "UnassignTileOrderCommand",
+    "SwapOrMoveTileOrderCommand",
+    "BatchTileOrderCommand",
     "ResetTileOrderCommand",
     "ReplaceTileOrderMappingsCommand",
     "ShiftRemoveTileOrderCommand",
