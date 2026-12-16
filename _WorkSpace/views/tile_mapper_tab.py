@@ -1,8 +1,8 @@
 import os
 from typing import Dict, Optional, Set, Tuple, Any
 from PIL import Image
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal
-from PySide6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QKeyEvent
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QTimer
+from PySide6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QKeyEvent, QShowEvent
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -608,6 +608,8 @@ class TileMapperTab(QWidget):
         self.command_manager.add_change_listener(self._on_command_history_changed)
         self._updating_combo = False
         self._inspected_cell = (-1, -1)
+        self._last_loaded_region_size: Optional[Tuple[int, int]] = None
+        self._pending_fit_to_screen: bool = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -672,14 +674,21 @@ class TileMapperTab(QWidget):
 
         order_group = QGroupBox("2. 타일 순서 지정 (클릭 매핑 & 일괄/교환)")
         order_layout = QVBoxLayout(order_group)
-        lbl_guide = QLabel(
-            "• 빈 타일 좌클릭 / 드래그: 단일 또는 행우선(좌→우, 상→하) 일괄 ID 부여\n"
-            "• Ctrl + 드래그: 할당된 타일 위에서도 강제 박스 일괄 선택 (Swap/Move 방지)\n"
-            "• 할당된 타일 드래그 & 드롭: 다른 할당 타일과 순서 교환(Swap) / 빈 칸으로 번호 이동(Move)\n"
-            "• 할당된 타일 좌클릭 또는 우클릭: 해당 타일 ID만 회수 (뒷순서 재정렬 없음)\n"
-            "• Shift + 좌클릭 / 드래그: 인스펙터 대상만 선택 / 영역 내 타일 일괄 회수"
+        self.lbl_guide = QLabel(
+            "• 좌클릭/드래그: ID 부여·회수·일괄선택 | 할당 타일 드래그: Swap/Move\n"
+            "• 보조키: Ctrl+드래그(강제 박스) · Shift(인스펙터/일괄회수) [상세: 마우스 오버]"
         )
-        lbl_guide.setWordWrap(True)
+        self.lbl_guide.setWordWrap(True)
+        self.lbl_guide.setStyleSheet("color: #b8c2cc;")
+        self.lbl_guide.setToolTip(
+            "<b>타일 순서 지정 상세 조작 안내</b><br>"
+            "• <b>빈 타일 좌클릭 / 드래그</b>: 단일 또는 행우선(좌→우, 상→하) 일괄 ID 부여<br>"
+            "• <b>Ctrl + 드래그</b>: 할당된 타일 위에서도 강제 박스 일괄 선택 (Swap/Move 방지)<br>"
+            "• <b>할당된 타일 드래그 &amp; 드롭</b>: 다른 할당 타일과 순서 교환(Swap) / 빈 칸으로 번호 이동(Move)<br>"
+            "• <b>할당된 타일 좌클릭 또는 우클릭</b>: 해당 타일 ID만 회수 (뒷순서 재정렬 없음)<br>"
+            "• <b>Shift + 좌클릭 / 드래그</b>: 인스펙터 대상만 선택 / 영역 내 타일 일괄 회수<br>"
+            "• <b>공통 단축키</b>: Ctrl+Z(실행 취소) · Ctrl+Y(다시 실행) · Ctrl+F(화면 맞춤) · Space+드래그(캔버스 이동)"
+        )
 
         self.chk_skip_transparent_seq = QCheckBox("할당/이동/자동 부여 시 완전 투명 타일 건너뛰기")
         self.chk_skip_transparent_seq.setChecked(True)
@@ -698,7 +707,7 @@ class TileMapperTab(QWidget):
         btn_auto_seq.clicked.connect(self._on_auto_sequential)
         btn_reset_order.clicked.connect(self._on_reset_order)
 
-        order_layout.addWidget(lbl_guide)
+        order_layout.addWidget(self.lbl_guide)
         order_layout.addWidget(self.chk_skip_transparent_seq)
         order_layout.addLayout(policy_row)
         order_layout.addWidget(btn_auto_seq)
@@ -806,11 +815,29 @@ class TileMapperTab(QWidget):
         if hasattr(self, "canvas"):
             self.canvas.set_transparent_cells(transparent)
 
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._pending_fit_to_screen:
+            QTimer.singleShot(0, self._apply_pending_fit)
+
+    def _apply_pending_fit(self) -> None:
+        if not self._pending_fit_to_screen:
+            return
+        if self._current_region_img is None or self.canvas.image_width <= 0:
+            self._pending_fit_to_screen = False
+            return
+        vp = self.canvas.viewport()
+        if self.isVisible() and vp.width() > 32 and vp.height() > 32:
+            self._pending_fit_to_screen = False
+            self.canvas.fit_to_screen()
+
     def set_project_and_image(
         self, project: ProjectModel, source_img: Optional[Image.Image]
     ) -> None:
         self._project = project
         self._source_image = source_img
+        self._last_loaded_region_size = None
+        self._pending_fit_to_screen = False
         self.refresh_region_list()
 
     def refresh_region_list(self, select_region_id: str = "") -> None:
@@ -822,15 +849,19 @@ class TileMapperTab(QWidget):
             self.combo_regions.addItem(f"{reg.base_name} ({reg.width}x{reg.height})", reg.region_id)
             if reg.region_id == prev_id:
                 selected_idx = idx
-        self._updating_combo = False
-        self._inspected_cell = (-1, -1)
         if self.combo_regions.count() > 0:
             self.combo_regions.setCurrentIndex(selected_idx)
+        self._updating_combo = False
+
+        self._inspected_cell = (-1, -1)
+        if self.combo_regions.count() > 0:
             self.canvas._inspected_cell = (-1, -1)
             self._inspected_cell = (-1, -1)
             self._load_selected_region()
         else:
             self._current_region_img = None
+            self._last_loaded_region_size = None
+            self._pending_fit_to_screen = False
             self._transparent_cells.clear()
             self.canvas.set_transparent_cells(set())
             self.canvas.set_pil_image(None)
@@ -855,10 +886,14 @@ class TileMapperTab(QWidget):
         self._inspected_cell = (-1, -1)
         self._load_selected_region()
 
-    def _load_selected_region(self, reset_view: bool = True, clear_history: bool = True) -> None:
+    def _load_selected_region(
+        self, reset_view: Optional[bool] = None, clear_history: bool = True
+    ) -> None:
         reg = self.current_region()
         if reg is None or self._source_image is None:
             self._current_region_img = None
+            self._last_loaded_region_size = None
+            self._pending_fit_to_screen = False
             self._transparent_cells.clear()
             self.canvas.set_transparent_cells(set())
             self.canvas.set_pil_image(None)
@@ -888,10 +923,36 @@ class TileMapperTab(QWidget):
         self._sync_canvas_preview_options()
         self.canvas.set_padding_digits(self._project.export_config.padding_digits)
         self.canvas.set_tile_order_model(self._tile_order)
-        self.canvas.set_pil_image(self._current_region_img, reset_view=reset_view)
-        if reset_view:
-            for _ in range(4):
-                self.canvas.zoom_in()
+
+        # 이전 영역과 해상도가 같으면 현재 줌 배율·스크롤 위치를 유지하고, 크기가 달라졌을 때만 화면 맞춤 적용
+        new_size = (self._current_region_img.width, self._current_region_img.height)
+        if reset_view is None:
+            should_fit = (
+                self._last_loaded_region_size is None
+                or self._last_loaded_region_size != new_size
+                or self._pending_fit_to_screen
+            )
+        else:
+            should_fit = bool(reset_view)
+
+        if should_fit:
+            self.canvas.set_pil_image(self._current_region_img, reset_view=True)
+            vp = self.canvas.viewport()
+            if self.isVisible() and vp.width() > 32 and vp.height() > 32:
+                self._pending_fit_to_screen = False
+                self.canvas.fit_to_screen()
+            else:
+                self._pending_fit_to_screen = True
+        else:
+            h_bar = self.canvas.horizontalScrollBar()
+            v_bar = self.canvas.verticalScrollBar()
+            prev_h = h_bar.value()
+            prev_v = v_bar.value()
+            self.canvas.set_pil_image(self._current_region_img, reset_view=False)
+            h_bar.setValue(prev_h)
+            v_bar.setValue(prev_v)
+
+        self._last_loaded_region_size = new_size
         self._update_analysis_preview()
         self._update_status_labels()
 
