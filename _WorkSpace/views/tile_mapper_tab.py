@@ -30,6 +30,7 @@ from commands.tile_order_commands import (
     BatchTileOrderCommand,
     ResetTileOrderCommand,
     ReplaceTileOrderMappingsCommand,
+    ChangeTileGridSizeCommand,
 )
 from services.image_service import ImageService
 from services.serializer_service import ProjectSerializer
@@ -72,11 +73,12 @@ class TileMapperCanvas(PixelCanvasView):
         self._last_drag_cell: Tuple[int, int] = (-1, -1)
         self._inspected_cell: Tuple[int, int] = (-1, -1)
 
-        # Box selection state (empty cell drag or Shift+drag)
+        # Box selection state (empty cell drag, Shift+drag, or Ctrl+drag)
         self._is_box_selecting: bool = False
         self._box_start_scene: QPointF = QPointF()
         self._current_box_rect: QRectF = QRectF()
         self._box_shift_active: bool = False
+        self._box_force_mode: bool = False
 
         # Ghost preview simulation options & cached transparent cell coordinates
         self._preview_reuse_holes: bool = True
@@ -93,6 +95,7 @@ class TileMapperCanvas(PixelCanvasView):
         self._is_box_selecting = False
         self._current_box_rect = QRectF()
         self._box_shift_active = False
+        self._box_force_mode = False
         self._is_dragging_tile = False
         self._drag_src_cell = (-1, -1)
         self._drag_hover_cell = (-1, -1)
@@ -232,20 +235,23 @@ class TileMapperCanvas(PixelCanvasView):
                 clamped_pos = self._clamp_to_image(raw_scene_pos)
                 col, row = self._scene_to_cell(clamped_pos)
                 is_shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                is_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
 
                 self._inspected_cell = (col, row)
                 self.tile_cell_inspected.emit(col, row)
 
                 # 이미 ID가 할당된 타일에서 일반 좌클릭 시작 -> Swap / Move 드래그 모드 진입
-                if not is_shift and self._tile_order.has_coord(col, row):
+                # (Shift 또는 Ctrl 보조키가 눌려 있으면 할당 타일 위에서도 강제 박스 선택으로 분기)
+                if not is_shift and not is_ctrl and self._tile_order.has_coord(col, row):
                     self._is_dragging_tile = True
                     self._drag_src_cell = (col, row)
                     self._drag_hover_cell = (col, row)
                     self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 else:
-                    # 빈 타일 또는 Shift 누른 상태 -> 박스 선택 / 단일 클릭 모드 진입
+                    # 빈 타일 또는 Shift/Ctrl 누른 상태 -> 박스 선택 / 단일 클릭 모드 진입
                     self._is_box_selecting = True
                     self._box_shift_active = is_shift
+                    self._box_force_mode = is_ctrl
                     self._box_start_scene = clamped_pos
                     self._current_box_rect = QRectF(clamped_pos, clamped_pos)
 
@@ -372,8 +378,10 @@ class TileMapperCanvas(PixelCanvasView):
             and self.image_width > 0
             and self.image_height > 0
         ):
+            was_force_box = self._box_force_mode
             self._is_box_selecting = False
             self._box_shift_active = False
+            self._box_force_mode = False
             end_pos = self._clamp_to_image(self.mapToScene(event.position().toPoint()))
             start_pos = self._box_start_scene
             self._current_box_rect = QRectF()
@@ -386,7 +394,7 @@ class TileMapperCanvas(PixelCanvasView):
                 if c0 == c1 and r0 == r1:
                     self._inspected_cell = (c0, r0)
                     self.tile_cell_inspected.emit(c0, r0)
-                    if not is_shift:
+                    if not is_shift and not was_force_box:
                         self.tile_cell_clicked.emit(c0, r0)
                 else:
                     c_start, c_end = min(c0, c1), max(c0, c1)
@@ -666,10 +674,10 @@ class TileMapperTab(QWidget):
         order_layout = QVBoxLayout(order_group)
         lbl_guide = QLabel(
             "• 빈 타일 좌클릭 / 드래그: 단일 또는 행우선(좌→우, 상→하) 일괄 ID 부여\n"
+            "• Ctrl + 드래그: 할당된 타일 위에서도 강제 박스 일괄 선택 (Swap/Move 방지)\n"
             "• 할당된 타일 드래그 & 드롭: 다른 할당 타일과 순서 교환(Swap) / 빈 칸으로 번호 이동(Move)\n"
             "• 할당된 타일 좌클릭 또는 우클릭: 해당 타일 ID만 회수 (뒷순서 재정렬 없음)\n"
-            "• Shift + 좌클릭: ID 변경 없이 인스펙터 분석 대상만 선택\n"
-            "• Shift + 드래그: 영역 내 할당된 타일 일괄 회수"
+            "• Shift + 좌클릭 / 드래그: 인스펙터 대상만 선택 / 영역 내 타일 일괄 회수"
         )
         lbl_guide.setWordWrap(True)
 
@@ -896,24 +904,9 @@ class TileMapperTab(QWidget):
         if reg.tile_width == new_w and reg.tile_height == new_h:
             return
 
-        from commands.region_commands import ModifyRegionCommand
-        before = reg.clone()
-        after = reg.clone()
-        after.tile_width = new_w
-        after.tile_height = new_h
-        after.prune_out_of_bounds_mappings()
-
-        cmd = ModifyRegionCommand(self._project, before, after)
-        win = self.window()
-        if hasattr(win, "region_slicer_tab"):
-            win.region_slicer_tab.command_manager.execute_command(cmd)
-        else:
-            cmd.execute()
-
-        self.canvas._inspected_cell = (-1, -1)
-        self._inspected_cell = (-1, -1)
-        self._load_selected_region(reset_view=False, clear_history=True)
-        self.region_order_linked.emit()
+        # Tile Mapper 자체 CommandManager에 기록하여 직후 Ctrl+Z/Ctrl+Y가 즉시 동작하도록 정렬
+        cmd = ChangeTileGridSizeCommand(self._project, reg.region_id, self._tile_order, new_w, new_h)
+        self.command_manager.execute_command(cmd)
 
     def _on_tile_inspected(self, col: int, row: int) -> None:
         self._inspected_cell = (col, row)
@@ -1290,8 +1283,27 @@ class TileMapperTab(QWidget):
         reg = self.current_region()
         if reg is not None:
             reg.custom_mappings = self._tile_order.clone_mappings()
+
+        grid_changed = (
+            self.canvas._grid_w != self._tile_order.tile_width
+            or self.canvas._grid_h != self._tile_order.tile_height
+        )
+        if grid_changed:
+            self.spin_tile_w.setValue(self._tile_order.tile_width)
+            self.spin_tile_h.setValue(self._tile_order.tile_height)
+            self.canvas.set_grid(self._tile_order.tile_width, self._tile_order.tile_height, True)
+            self._rebuild_transparent_cell_cache()
+
+            col, row = self._inspected_cell
+            if not (0 <= col < self._tile_order.cols and 0 <= row < self._tile_order.rows):
+                self._inspected_cell = (-1, -1)
+                self.canvas._inspected_cell = (-1, -1)
+            self._update_analysis_preview()
+            self.region_order_linked.emit()
+        else:
+            self._update_analysis_meta()
+
         self.canvas.viewport().update()
-        self._update_analysis_meta()
         self._update_status_labels()
 
     def _update_status_labels(self) -> None:

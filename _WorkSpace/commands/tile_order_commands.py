@@ -1,4 +1,5 @@
 from typing import List, Optional
+from models.project_model import ProjectModel
 from models.tile_order_model import TileOrderModel, TileOrderEntry
 from .base_command import ICommand
 
@@ -208,3 +209,79 @@ class ShiftRemoveTileOrderCommand(ICommand):
     @property
     def description(self) -> str:
         return f"Remove Tile ID {self._target_id}"
+class ChangeTileGridSizeCommand(ICommand):
+    """Tile Mapper 탭 내에서 타일 그리드 크기(W x H) 변경을 Undo/Redo 스택에 정렬하는 커맨드."""
+
+    def __init__(
+        self,
+        project: ProjectModel,
+        region_id: str,
+        model: TileOrderModel,
+        new_tile_width: int,
+        new_tile_height: int,
+    ) -> None:
+        self._project = project
+        self._region_id = region_id
+        self._model = model
+
+        reg = self._project.get_region_by_id(self._region_id)
+        reg_w = reg.width if reg is not None else model.cols * model.tile_width
+        reg_h = reg.height if reg is not None else model.rows * model.tile_height
+
+        self._before_w = reg.tile_width if reg is not None else model.tile_width
+        self._before_h = reg.tile_height if reg is not None else model.tile_height
+        self._before_cols = model.cols
+        self._before_rows = model.rows
+        self._before_mappings = model.clone_mappings()
+
+        self._after_w = max(1, int(new_tile_width))
+        self._after_h = max(1, int(new_tile_height))
+        self._after_cols = reg_w // self._after_w if self._after_w > 0 else 0
+        self._after_rows = reg_h // self._after_h if self._after_h > 0 else 0
+        self._after_mappings = [
+            TileOrderEntry(e.tile_id, e.col, e.row)
+            for e in self._before_mappings
+            if 0 <= e.col < self._after_cols and 0 <= e.row < self._after_rows
+        ]
+
+    def _apply(
+        self,
+        tile_w: int,
+        tile_h: int,
+        cols: int,
+        rows: int,
+        mappings: List[TileOrderEntry],
+    ) -> None:
+        reg = self._project.get_region_by_id(self._region_id)
+        if reg is not None:
+            reg.tile_width = tile_w
+            reg.tile_height = tile_h
+            reg.custom_mappings = [TileOrderEntry(e.tile_id, e.col, e.row) for e in mappings]
+
+        self._model.tile_width = tile_w
+        self._model.tile_height = tile_h
+        self._model.cols = cols
+        self._model.rows = rows
+        self._model.mappings = [TileOrderEntry(e.tile_id, e.col, e.row) for e in mappings]
+
+    def execute(self) -> None:
+        self._apply(
+            self._after_w,
+            self._after_h,
+            self._after_cols,
+            self._after_rows,
+            self._after_mappings,
+        )
+
+    def undo(self) -> None:
+        self._apply(
+            self._before_w,
+            self._before_h,
+            self._before_cols,
+            self._before_rows,
+            self._before_mappings,
+        )
+
+    @property
+    def description(self) -> str:
+        return f"Change Tile Grid Size ({self._before_w}x{self._before_h} -> {self._after_w}x{self._after_h})"

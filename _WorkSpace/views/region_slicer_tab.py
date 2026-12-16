@@ -45,6 +45,7 @@ from commands.region_commands import (
     ModifyRegionCommand,
     AutoSliceRegionsCommand,
     BatchModifyRegionsCommand,
+    BatchDeleteRegionsCommand,
 )
 from services.image_service import ImageService
 from .canvas_base import PixelCanvasView
@@ -1113,10 +1114,28 @@ class RegionSlicerTab(QWidget):
         if isinstance(focus_widget, (QLineEdit, QSpinBox)):
             return
 
-        reg = self.current_region()
-        if reg is None:
+        selected_items = self.list_regions.selectedItems()
+        region_ids = []
+        seen = set()
+        for item in selected_items:
+            r_id = item.data(Qt.ItemDataRole.UserRole)
+            if r_id and r_id not in seen and self._project.get_region_by_id(r_id) is not None:
+                seen.add(r_id)
+                region_ids.append(r_id)
+
+        # 목록 선택이 비어 있는 경우 캔버스에 선택된 단일 영역이 있으면 대체 대상로 사용
+        if not region_ids and self.canvas._selected_region_id:
+            if self._project.get_region_by_id(self.canvas._selected_region_id) is not None:
+                region_ids.append(self.canvas._selected_region_id)
+
+        if not region_ids:
             return
-        cmd = DeleteRegionCommand(self._project, reg.region_id)
+
+        if len(region_ids) == 1:
+            cmd = DeleteRegionCommand(self._project, region_ids[0])
+        else:
+            cmd = BatchDeleteRegionsCommand(self._project, region_ids)
+
         self.command_manager.execute_command(cmd)
         self.canvas.set_edit_mode(RegionSlicerCanvas.MODE_SELECT)
 

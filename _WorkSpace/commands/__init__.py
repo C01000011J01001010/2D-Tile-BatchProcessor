@@ -5,6 +5,7 @@ from .region_commands import (
     ModifyRegionCommand,
     AutoSliceRegionsCommand,
     BatchModifyRegionsCommand,
+    BatchDeleteRegionsCommand,
 )
 from .tile_order_commands import (
     AssignTileOrderCommand,
@@ -14,6 +15,7 @@ from .tile_order_commands import (
     ResetTileOrderCommand,
     ReplaceTileOrderMappingsCommand,
     ShiftRemoveTileOrderCommand,
+    ChangeTileGridSizeCommand,
 )
 
 __all__ = [
@@ -24,6 +26,7 @@ __all__ = [
     "ModifyRegionCommand",
     "AutoSliceRegionsCommand",
     "BatchModifyRegionsCommand",
+    "BatchDeleteRegionsCommand",
     "AssignTileOrderCommand",
     "UnassignTileOrderCommand",
     "SwapOrMoveTileOrderCommand",
@@ -31,4 +34,5 @@ __all__ = [
     "ResetTileOrderCommand",
     "ReplaceTileOrderMappingsCommand",
     "ShiftRemoveTileOrderCommand",
+    "ChangeTileGridSizeCommand",
 ]
