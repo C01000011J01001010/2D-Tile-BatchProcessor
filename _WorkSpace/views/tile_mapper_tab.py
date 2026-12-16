@@ -1,8 +1,8 @@
 import os
-from typing import Optional, Tuple
+from typing import Dict, Optional, Set, Tuple, Any
 from PIL import Image
 from PySide6.QtCore import Qt, QRectF, QPointF, Signal
-from PySide6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent
+from PySide6.QtGui import QPainter, QPen, QColor, QFont, QMouseEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -62,6 +62,7 @@ class TileMapperCanvas(PixelCanvasView):
     tile_cell_inspected = Signal(int, int)
     tile_box_selected = Signal(int, int, int, int, bool)  # c_start, r_start, c_end, r_end, is_shift
     tile_swap_or_move_requested = Signal(int, int, int, int)  # src_col, src_row, dst_col, dst_row
+    padding_digits_changed = Signal(int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -75,6 +76,12 @@ class TileMapperCanvas(PixelCanvasView):
         self._is_box_selecting: bool = False
         self._box_start_scene: QPointF = QPointF()
         self._current_box_rect: QRectF = QRectF()
+        self._box_shift_active: bool = False
+
+        # Ghost preview simulation options & cached transparent cell coordinates
+        self._preview_reuse_holes: bool = True
+        self._preview_skip_transparent: bool = True
+        self._transparent_cells: Set[Tuple[int, int]] = set()
 
         # Tile Drag-and-Drop state (Swap / Move)
         self._is_dragging_tile: bool = False
@@ -85,6 +92,7 @@ class TileMapperCanvas(PixelCanvasView):
         self._tile_order = model
         self._is_box_selecting = False
         self._current_box_rect = QRectF()
+        self._box_shift_active = False
         self._is_dragging_tile = False
         self._drag_src_cell = (-1, -1)
         self._drag_hover_cell = (-1, -1)
@@ -93,8 +101,23 @@ class TileMapperCanvas(PixelCanvasView):
         self.viewport().update()
 
     def set_padding_digits(self, digits: int) -> None:
-        self._padding_digits = max(1, digits)
+        new_digits = max(1, digits)
+        changed = (new_digits != self._padding_digits)
+        self._padding_digits = new_digits
         self.viewport().update()
+        if changed:
+            self.padding_digits_changed.emit(self._padding_digits)
+
+    def set_box_preview_options(self, reuse_holes: bool, skip_transparent: bool) -> None:
+        self._preview_reuse_holes = bool(reuse_holes)
+        self._preview_skip_transparent = bool(skip_transparent)
+        if self._is_box_selecting:
+            self.viewport().update()
+
+    def set_transparent_cells(self, cells: Set[Tuple[int, int]]) -> None:
+        self._transparent_cells = set(cells)
+        if self._is_box_selecting:
+            self.viewport().update()
 
     def _clamp_to_image(self, pt: QPointF) -> QPointF:
         max_x = max(0.0, float(self.image_width) - 0.001)
@@ -111,6 +134,85 @@ class TileMapperCanvas(PixelCanvasView):
         c = max(0, min(self._tile_order.cols - 1, int(pt.x() // tw)))
         r = max(0, min(self._tile_order.rows - 1, int(pt.y() // th)))
         return (c, r)
+
+    def compute_box_preview(
+        self, c_start: int, r_start: int, c_end: int, r_end: int, is_shift: bool
+    ) -> Dict[str, Any]:
+        """드래그 박스 해제 시 실제 적용될 ID 할당/투명 제외/회수 결과를 실시간 시뮬레이션."""
+        result: Dict[str, Any] = {
+            "mode": "assign",
+            "ghost_assignments": {},
+            "skipped_transparent": set(),
+            "unassign_targets": set(),
+        }
+        if self._tile_order is None:
+            return result
+
+        cells = [
+            (c, r)
+            for r in range(r_start, r_end + 1)
+            for c in range(c_start, c_end + 1)
+            if 0 <= c < self._tile_order.cols and 0 <= r < self._tile_order.rows
+        ]
+        if not cells:
+            return result
+
+        assigned_coords = {(m.col, m.row) for m in self._tile_order.mappings}
+
+        if is_shift:
+            result["mode"] = "unassign"
+            result["unassign_targets"] = {cell for cell in cells if cell in assigned_coords}
+            return result
+
+        assignable = []
+        skipped_transparent: Set[Tuple[int, int]] = set()
+        for cell in cells:
+            if cell not in assigned_coords:
+                if self._preview_skip_transparent and cell in self._transparent_cells:
+                    skipped_transparent.add(cell)
+                else:
+                    assignable.append(cell)
+
+        result["skipped_transparent"] = skipped_transparent
+
+        if assignable:
+            result["mode"] = "assign"
+            used = {m.tile_id for m in self._tile_order.mappings}
+            ghost_assignments: Dict[Tuple[int, int], int] = {}
+
+            if self._preview_reuse_holes:
+                candidate = 0
+                for cell in assignable:
+                    while candidate in used:
+                        candidate += 1
+                    ghost_assignments[cell] = candidate
+                    used.add(candidate)
+                    candidate += 1
+            else:
+                next_val = (max(used) + 1) if used else 0
+                for cell in assignable:
+                    ghost_assignments[cell] = next_val
+                    next_val += 1
+
+            result["ghost_assignments"] = ghost_assignments
+            return result
+
+        # 미할당 유효 타일이 없는 경우: 드롭 시 박스 내 할당 타일 일괄 회수로 동작
+        result["mode"] = "unassign"
+        result["unassign_targets"] = {cell for cell in cells if cell in assigned_coords}
+        return result
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._is_box_selecting and event.key() == Qt.Key.Key_Shift and not event.isAutoRepeat():
+            self._box_shift_active = True
+            self.viewport().update()
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QKeyEvent) -> None:
+        if self._is_box_selecting and event.key() == Qt.Key.Key_Shift and not event.isAutoRepeat():
+            self._box_shift_active = False
+            self.viewport().update()
+        super().keyReleaseEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if (
@@ -143,6 +245,7 @@ class TileMapperCanvas(PixelCanvasView):
                 else:
                     # 빈 타일 또는 Shift 누른 상태 -> 박스 선택 / 단일 클릭 모드 진입
                     self._is_box_selecting = True
+                    self._box_shift_active = is_shift
                     self._box_start_scene = clamped_pos
                     self._current_box_rect = QRectF(clamped_pos, clamped_pos)
 
@@ -200,6 +303,7 @@ class TileMapperCanvas(PixelCanvasView):
             and self.image_width > 0
             and self.image_height > 0
         ):
+            self._box_shift_active = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             scene_pos = self._clamp_to_image(self.mapToScene(event.position().toPoint()))
             x1 = min(self._box_start_scene.x(), scene_pos.x())
             y1 = min(self._box_start_scene.y(), scene_pos.y())
@@ -269,6 +373,7 @@ class TileMapperCanvas(PixelCanvasView):
             and self.image_height > 0
         ):
             self._is_box_selecting = False
+            self._box_shift_active = False
             end_pos = self._clamp_to_image(self.mapToScene(event.position().toPoint()))
             start_pos = self._box_start_scene
             self._current_box_rect = QRectF()
@@ -369,10 +474,12 @@ class TileMapperCanvas(PixelCanvasView):
                     painter.setPen(QColor(220, 255, 220, 220))
                     painter.drawText(dst_rect, Qt.AlignmentFlag.AlignCenter, text)
 
-        # Draw active box selection cells & rubber-band
+        # Draw active box selection cells, Ghost ID preview & rubber-band
         if self._is_box_selecting and not self._current_box_rect.isEmpty():
             c0, r0 = self._scene_to_cell(self._current_box_rect.topLeft())
             c1, r1 = self._scene_to_cell(self._current_box_rect.bottomRight())
+            is_unassign_preview = self._box_shift_active
+
             if c0 >= 0 and r0 >= 0 and c1 >= 0 and r1 >= 0 and (c0 != c1 or r0 != r1):
                 c_start, c_end = min(c0, c1), max(c0, c1)
                 r_start, r_end = min(r0, r1), max(r0, r1)
@@ -382,12 +489,83 @@ class TileMapperCanvas(PixelCanvasView):
                     (c_end - c_start + 1) * tw,
                     (r_end - r_start + 1) * th,
                 )
-                painter.fillRect(sel_rect, QColor(80, 255, 120, 45))
-                cell_pen = QPen(QColor(80, 255, 120, 220), 0)
-                painter.setPen(cell_pen)
-                painter.drawRect(sel_rect)
 
-            box_pen = QPen(QColor(80, 255, 120, 255), 0, Qt.PenStyle.DashLine)
+                preview = self.compute_box_preview(
+                    c_start, r_start, c_end, r_end, self._box_shift_active
+                )
+                is_unassign_preview = (preview["mode"] == "unassign")
+
+                if is_unassign_preview:
+                    painter.fillRect(sel_rect, QColor(255, 80, 80, 30))
+                    # 회수 대상 칸 강조 표시 (반투명 빨강 + 대각선 표시)
+                    for uc, ur in preview["unassign_targets"]:
+                        u_rect = QRectF(uc * tw, ur * th, tw, th)
+                        painter.fillRect(u_rect, QColor(255, 65, 65, 115))
+                        x_pen = QPen(QColor(255, 130, 130, 230), 0)
+                        painter.setPen(x_pen)
+                        painter.drawRect(u_rect)
+                        margin_x = tw * 0.2
+                        margin_y = th * 0.2
+                        painter.drawLine(
+                            QPointF(u_rect.left() + margin_x, u_rect.top() + margin_y),
+                            QPointF(u_rect.right() - margin_x, u_rect.bottom() - margin_y),
+                        )
+                        painter.drawLine(
+                            QPointF(u_rect.right() - margin_x, u_rect.top() + margin_y),
+                            QPointF(u_rect.left() + margin_x, u_rect.bottom() - margin_y),
+                        )
+
+                    cell_pen = QPen(QColor(255, 100, 100, 220), 0)
+                    painter.setPen(cell_pen)
+                    painter.drawRect(sel_rect)
+                else:
+                    painter.fillRect(sel_rect, QColor(80, 255, 120, 28))
+
+                    # 투명 제외 칸 표시 (어두운 음영 + 대각선 X)
+                    for sc, sr in preview["skipped_transparent"]:
+                        s_rect = QRectF(sc * tw, sr * th, tw, th)
+                        painter.fillRect(s_rect, QColor(50, 50, 56, 120))
+                        skip_pen = QPen(QColor(175, 175, 185, 170), 0)
+                        painter.setPen(skip_pen)
+                        margin_x = tw * 0.22
+                        margin_y = th * 0.22
+                        painter.drawLine(
+                            QPointF(s_rect.left() + margin_x, s_rect.top() + margin_y),
+                            QPointF(s_rect.right() - margin_x, s_rect.bottom() - margin_y),
+                        )
+                        painter.drawLine(
+                            QPointF(s_rect.right() - margin_x, s_rect.top() + margin_y),
+                            QPointF(s_rect.left() + margin_x, s_rect.bottom() - margin_y),
+                        )
+
+                    # 할당 예정 칸 고스트 ID 프리뷰 렌더링
+                    ghost_border = QPen(QColor(130, 255, 175, 210), 0, Qt.PenStyle.DotLine)
+                    for (gc, gr), pred_id in preview["ghost_assignments"].items():
+                        g_rect = QRectF(gc * tw, gr * th, tw, th)
+                        painter.fillRect(g_rect, QColor(80, 255, 140, 75))
+                        painter.setPen(ghost_border)
+                        painter.drawRect(g_rect)
+
+                        ghost_text = f"{pred_id:0{self._padding_digits}d}"
+                        painter.setPen(QColor(0, 0, 0, 160))
+                        painter.drawText(
+                            g_rect.translated(0.6, 0.6),
+                            Qt.AlignmentFlag.AlignCenter,
+                            ghost_text,
+                        )
+                        painter.setPen(QColor(190, 255, 200, 225))
+                        painter.drawText(g_rect, Qt.AlignmentFlag.AlignCenter, ghost_text)
+
+                    cell_pen = QPen(QColor(80, 255, 120, 220), 0)
+                    painter.setPen(cell_pen)
+                    painter.drawRect(sel_rect)
+
+            rubber_color = (
+                QColor(255, 110, 110, 255)
+                if is_unassign_preview
+                else QColor(80, 255, 120, 255)
+            )
+            box_pen = QPen(rubber_color, 0, Qt.PenStyle.DashLine)
             painter.setPen(box_pen)
             painter.drawRect(self._current_box_rect)
 
@@ -416,6 +594,7 @@ class TileMapperTab(QWidget):
         self._source_image: Optional[Image.Image] = None
         self._current_region_img: Optional[Image.Image] = None
         self._tile_order = TileOrderModel()
+        self._transparent_cells: Set[Tuple[int, int]] = set()
 
         self.command_manager = CommandManager()
         self.command_manager.add_change_listener(self._on_command_history_changed)
@@ -458,6 +637,7 @@ class TileMapperTab(QWidget):
         self.canvas.tile_cell_inspected.connect(self._on_tile_inspected)
         self.canvas.tile_box_selected.connect(self._on_tile_box_selected)
         self.canvas.tile_swap_or_move_requested.connect(self._on_tile_swap_or_move)
+        self.canvas.padding_digits_changed.connect(self._on_padding_digits_changed)
 
         right_widget = QWidget(self)
         right_layout = QVBoxLayout(right_widget)
@@ -495,13 +675,14 @@ class TileMapperTab(QWidget):
 
         self.chk_skip_transparent_seq = QCheckBox("할당/이동/자동 부여 시 완전 투명 타일 건너뛰기")
         self.chk_skip_transparent_seq.setChecked(True)
+        self.chk_skip_transparent_seq.toggled.connect(self._on_preview_option_changed)
 
         policy_row = QHBoxLayout()
         policy_row.addWidget(QLabel("빈 ID(부분취소) 발생 시:"))
         self.combo_id_policy = QComboBox()
         self.combo_id_policy.addItem("비어있는 ID부터 우선 채우기")
         self.combo_id_policy.addItem("끝 순서(최대 ID+1)부터 부여")
-        self.combo_id_policy.currentIndexChanged.connect(lambda _: self._update_status_labels())
+        self.combo_id_policy.currentIndexChanged.connect(self._on_preview_option_changed)
         policy_row.addWidget(self.combo_id_policy, stretch=1)
 
         btn_auto_seq = QPushButton("좌상단 -> 우하단 자동 순차 번호 부여")
@@ -555,8 +736,18 @@ class TileMapperTab(QWidget):
         self.lbl_analysis_preview.setStyleSheet("background-color: #222222; color: #888888; border: 1px solid #444;")
         self.lbl_analysis_preview.setFixedSize(144, 144)
 
+        # 선택 타일 메타 정보 라벨 (좌표, 할당 ID, 47타일 규칙명)
+        self.lbl_analysis_meta = QLabel("좌표: -  |  할당 ID: -\n규칙: 타일을 선택하면 정보가 표시됩니다")
+        self.lbl_analysis_meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_analysis_meta.setWordWrap(True)
+        self.lbl_analysis_meta.setStyleSheet(
+            "background-color: #1e1e22; color: #d8dee9; border: 1px solid #3c3c44; "
+            "border-radius: 3px; padding: 6px; font-size: 12px;"
+        )
+
         analysis_layout.addWidget(self.combo_analysis_mode)
         analysis_layout.addWidget(self.lbl_analysis_preview, alignment=Qt.AlignmentFlag.AlignCenter)
+        analysis_layout.addWidget(self.lbl_analysis_meta)
 
         self.combo_analysis_mode.currentIndexChanged.connect(self._update_analysis_preview)
 
@@ -571,10 +762,41 @@ class TileMapperTab(QWidget):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
 
+        self._sync_canvas_preview_options()
+
     def _reuse_holes_enabled(self) -> bool:
         if hasattr(self, "combo_id_policy"):
             return self.combo_id_policy.currentIndex() == 0
         return True
+
+    def _sync_canvas_preview_options(self) -> None:
+        if hasattr(self, "canvas") and hasattr(self, "chk_skip_transparent_seq"):
+            self.canvas.set_box_preview_options(
+                reuse_holes=self._reuse_holes_enabled(),
+                skip_transparent=self.chk_skip_transparent_seq.isChecked(),
+            )
+
+    def _on_padding_digits_changed(self, _digits: int) -> None:
+        self._update_analysis_meta()
+        self._update_status_labels()
+
+    def _on_preview_option_changed(self, *_args) -> None:
+        self._sync_canvas_preview_options()
+        self._update_status_labels()
+
+    def _rebuild_transparent_cell_cache(self) -> None:
+        transparent: Set[Tuple[int, int]] = set()
+        if self._current_region_img is not None and self._tile_order is not None:
+            tw = self._tile_order.tile_width
+            th = self._tile_order.tile_height
+            for r in range(self._tile_order.rows):
+                for c in range(self._tile_order.cols):
+                    tile_img = ImageService.crop_tile(self._current_region_img, c, r, tw, th)
+                    if ImageService.is_fully_transparent(tile_img):
+                        transparent.add((c, r))
+        self._transparent_cells = transparent
+        if hasattr(self, "canvas"):
+            self.canvas.set_transparent_cells(transparent)
 
     def set_project_and_image(
         self, project: ProjectModel, source_img: Optional[Image.Image]
@@ -598,13 +820,15 @@ class TileMapperTab(QWidget):
             self.combo_regions.setCurrentIndex(selected_idx)
             self.canvas._inspected_cell = (-1, -1)
             self._inspected_cell = (-1, -1)
-            self._update_analysis_preview()
             self._load_selected_region()
         else:
             self._current_region_img = None
+            self._transparent_cells.clear()
+            self.canvas.set_transparent_cells(set())
             self.canvas.set_pil_image(None)
             self._tile_order.clear()
             self.command_manager.clear()
+            self._update_analysis_preview()
             self._update_status_labels()
 
     def current_region_id(self) -> str:
@@ -619,13 +843,18 @@ class TileMapperTab(QWidget):
     def _on_region_combo_changed(self, _index: int) -> None:
         if self._updating_combo:
             return
+        self.canvas._inspected_cell = (-1, -1)
+        self._inspected_cell = (-1, -1)
         self._load_selected_region()
 
     def _load_selected_region(self, reset_view: bool = True, clear_history: bool = True) -> None:
         reg = self.current_region()
         if reg is None or self._source_image is None:
             self._current_region_img = None
+            self._transparent_cells.clear()
+            self.canvas.set_transparent_cells(set())
             self.canvas.set_pil_image(None)
+            self._update_analysis_preview()
             return
 
         self.spin_tile_w.setValue(reg.tile_width)
@@ -646,12 +875,16 @@ class TileMapperTab(QWidget):
                 pass
         if clear_history:
             self.command_manager.clear()
+
+        self._rebuild_transparent_cell_cache()
+        self._sync_canvas_preview_options()
         self.canvas.set_padding_digits(self._project.export_config.padding_digits)
         self.canvas.set_tile_order_model(self._tile_order)
         self.canvas.set_pil_image(self._current_region_img, reset_view=reset_view)
         if reset_view:
             for _ in range(4):
                 self.canvas.zoom_in()
+        self._update_analysis_preview()
         self._update_status_labels()
 
     def _on_apply_tile_grid_size(self) -> None:
@@ -677,6 +910,8 @@ class TileMapperTab(QWidget):
         else:
             cmd.execute()
 
+        self.canvas._inspected_cell = (-1, -1)
+        self._inspected_cell = (-1, -1)
         self._load_selected_region(reset_view=False, clear_history=True)
         self.region_order_linked.emit()
 
@@ -684,7 +919,42 @@ class TileMapperTab(QWidget):
         self._inspected_cell = (col, row)
         self._update_analysis_preview()
 
+    def _update_analysis_meta(self) -> None:
+        if not hasattr(self, "lbl_analysis_meta"):
+            return
+        col, row = self._inspected_cell
+        if (
+            col < 0
+            or row < 0
+            or self._current_region_img is None
+            or self._tile_order is None
+            or not (0 <= col < self._tile_order.cols and 0 <= row < self._tile_order.rows)
+        ):
+            self.lbl_analysis_meta.setText(
+                "좌표: -  |  할당 ID: -\n규칙: 타일을 선택하면 정보가 표시됩니다"
+            )
+            return
+
+        digits = max(1, self._project.export_config.padding_digits)
+        assigned_id = self._tile_order.get_id_at(col, row)
+        if assigned_id is not None:
+            id_str = f"{assigned_id:0{digits}d}"
+            rule_text = TILE_RULES.get(
+                assigned_id, f"[{assigned_id:02d}] (사용자 정의 / 47타일 외)"
+            )
+            self.lbl_analysis_meta.setText(
+                f"좌표: ({col}, {row})  |  할당 ID: {id_str}\n규칙: {rule_text}"
+            )
+        else:
+            is_transparent = (col, row) in self._transparent_cells
+            status_text = "미할당 (완전 투명)" if is_transparent else "미할당"
+            self.lbl_analysis_meta.setText(
+                f"좌표: ({col}, {row})  |  상태: {status_text}\n규칙: -"
+            )
+
     def _update_analysis_preview(self) -> None:
+        self._update_analysis_meta()
+
         col, row = self._inspected_cell
         if col < 0 or row < 0 or self._current_region_img is None or self._tile_order is None:
             self.lbl_analysis_preview.clear()
@@ -756,14 +1026,7 @@ class TileMapperTab(QWidget):
 
         # 빈 타일 클릭 시 -> 투명 타일 체크 후 ID 부여
         if self.chk_skip_transparent_seq.isChecked():
-            tile_img = ImageService.crop_tile(
-                self._current_region_img,
-                col,
-                row,
-                self._tile_order.tile_width,
-                self._tile_order.tile_height,
-            )
-            if ImageService.is_fully_transparent(tile_img):
+            if (col, row) in self._transparent_cells:
                 return
 
         reuse_holes = self._reuse_holes_enabled()
@@ -784,14 +1047,7 @@ class TileMapperTab(QWidget):
 
         # 빈 칸으로 이동(Move) 시 투명 타일 건너뛰기 옵션이 켜져 있으면 완전 투명 칸은 무시
         if not self._tile_order.has_coord(dst_col, dst_row) and self.chk_skip_transparent_seq.isChecked():
-            tile_img = ImageService.crop_tile(
-                self._current_region_img,
-                dst_col,
-                dst_row,
-                self._tile_order.tile_width,
-                self._tile_order.tile_height,
-            )
-            if ImageService.is_fully_transparent(tile_img):
+            if (dst_col, dst_row) in self._transparent_cells:
                 return
 
         cmd = SwapOrMoveTileOrderCommand(
@@ -847,16 +1103,8 @@ class TileMapperTab(QWidget):
 
         for c, r in cells:
             if not temp_model.has_coord(c, r):
-                if skip_trans:
-                    tile_img = ImageService.crop_tile(
-                        self._current_region_img,
-                        c,
-                        r,
-                        temp_model.tile_width,
-                        temp_model.tile_height,
-                    )
-                    if ImageService.is_fully_transparent(tile_img):
-                        continue
+                if skip_trans and (c, r) in self._transparent_cells:
+                    continue
                 unassigned_cells.append((c, r))
 
         if unassigned_cells:
@@ -1043,6 +1291,7 @@ class TileMapperTab(QWidget):
         if reg is not None:
             reg.custom_mappings = self._tile_order.clone_mappings()
         self.canvas.viewport().update()
+        self._update_analysis_meta()
         self._update_status_labels()
 
     def _update_status_labels(self) -> None:
